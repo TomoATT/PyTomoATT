@@ -1640,6 +1640,46 @@ In this case, please set dist_in_data=True and read again."""
             "receiver records after removing: {}".format(self._count_records())
         )
 
+    def _keep_receiver_records(self, rec_list):
+        """Keep only named receivers in all record types."""
+        receiver_names = {str(receiver_name) for receiver_name in rec_list}
+        for receiver_records, field_names in self._iter_receiver_fields():
+            if receiver_records.empty:
+                continue
+            name_col = field_names[0]
+            remove_mask = ~receiver_records[name_col].astype(str).isin(
+                receiver_names
+            )
+            receiver_records.drop(
+                index=receiver_records.index[remove_mask],
+                inplace=True,
+            )
+            receiver_records.reset_index(drop=True, inplace=True)
+
+    def select_by_rec_names(self, rec_list, **kwargs):
+        """Select receivers by name and remove others
+
+        Only observations of receivers in ``rec_list`` are retained in
+        absolute, common-source, and common-receiver records. A
+        common-source record is kept only if both of its receivers are
+        listed in ``rec_list``.
+
+        :param rec_list: Name(s) of receivers to be retained
+        :type rec_list: list or str
+        """
+        if not isinstance(rec_list, (list, tuple, set, pd.Series, np.ndarray, str)):
+            raise TypeError("rec_list should be in list or str")
+        if isinstance(rec_list, str):
+            rec_list = [rec_list]
+        self.log.SrcReclog.info(
+            "receiver records before selection: {}".format(self._count_records())
+        )
+        self._keep_receiver_records(rec_list)
+        self.update(**kwargs)
+        self.log.SrcReclog.info(
+            "receiver records after selection: {}".format(self._count_records())
+        )
+
     def select_by_box_region(self, region, **kwargs):
         """
         Select sources and station in a box region

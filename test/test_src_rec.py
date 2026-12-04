@@ -370,6 +370,24 @@ class TestSrcRec(unittest.TestCase):
         self.assertTrue(sr.rec_points_cs.empty)
         self.assertTrue(sr.rec_points_cr.empty)
 
+    def test_select_by_rec_names_keeps_only_listed_receivers(self):
+        sr = SrcRec.read(self.duplicate_index_fname)
+
+        sr.select_by_rec_names(["STA1"])
+
+        self.assertEqual(sr.rec_points["staname"].tolist(), ["STA1"])
+        self.assertTrue(sr.rec_points_cs.empty)
+        self.assertTrue(sr.rec_points_cr.empty)
+
+    def test_select_by_rec_names_accepts_str_and_rejects_other_types(self):
+        sr = SrcRec.read(self.duplicate_index_fname)
+
+        sr.select_by_rec_names("STA2")
+
+        self.assertEqual(sr.rec_points["staname"].tolist(), ["STA2"])
+        with self.assertRaisesRegex(TypeError, "rec_list"):
+            sr.select_by_rec_names(1)
+
     def test_read_reindexes_duplicate_file_src_indices(self):
         sr = SrcRec.read(self.duplicate_index_fname)
 
