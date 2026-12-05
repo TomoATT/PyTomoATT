@@ -841,6 +841,7 @@ In this case, please set dist_in_data=True and read again."""
                     conflicting_receiver_names,
                 )
                 self._set_receiver_records_location(average_map)
+                self._drop_stale_distaz_columns()
                 averaged_receivers = pd.DataFrame(
                     [
                         {
@@ -965,13 +966,62 @@ In this case, please set dist_in_data=True and read again."""
                 receiver_rows["staname"].astype(str) == receiver_name,
                 ["stla", "stlo", "stel", "count"],
             ]
-            counts = locations["count"].astype(float)
-            total_count = counts.sum()
-            average_map[receiver_name] = tuple(
-                float((locations[column].astype(float) * counts).sum() / total_count)
-                for column in ("stla", "stlo", "stel")
+            counts = locations["count"].to_numpy(dtype=float)
+            average_map[receiver_name] = (
+                float(np.average(
+                    locations["stla"].to_numpy(dtype=float), weights=counts
+                )),
+                SrcRec._weighted_mean_longitude(
+                    locations["stlo"].to_numpy(dtype=float), counts
+                ),
+                float(np.average(
+                    locations["stel"].to_numpy(dtype=float), weights=counts
+                )),
             )
         return average_map
+
+    @staticmethod
+    def _weighted_mean_longitude(longitudes, weights):
+        """Weighted mean of longitudes that stays correct across the dateline.
+
+        Longitudes are unwrapped around the highest-weight longitude before
+        averaging, so 179 and -179 average to 180 rather than 0. The result
+        is returned in the input convention: [0, 360] if any input exceeds
+        180, otherwise [-180, 180].
+        """
+        longitudes = np.asarray(longitudes, dtype=float)
+        weights = np.asarray(weights, dtype=float)
+        reference = longitudes[np.argmax(weights)]
+        unwrapped = reference + (
+            (longitudes - reference + 180.0) % 360.0 - 180.0
+        )
+        mean = float(np.average(unwrapped, weights=weights))
+        lower, upper = (0.0, 360.0) if (longitudes > 180.0).any() \
+            else (-180.0, 180.0)
+        if mean < lower:
+            mean += 360.0
+        elif mean > upper:
+            mean -= 360.0
+        return mean
+
+    _DISTAZ_COLUMNS = ("dist_deg", "dist_km", "dist_3d_km", "az", "baz")
+
+    def _drop_stale_distaz_columns(self):
+        """Drop distance/azimuth columns after receiver locations change.
+
+        Methods that need them recalculate them with :meth:`calc_distaz`
+        when the columns are missing.
+        """
+        stale_columns = [
+            column for column in self._DISTAZ_COLUMNS
+            if column in self.rec_points.columns
+        ]
+        if stale_columns:
+            self.rec_points.drop(columns=stale_columns, inplace=True)
+            self.log.SrcReclog.warning(
+                "Receiver locations changed; dropped stale columns "
+                f"{stale_columns}. They will be recalculated when needed."
+            )
 
     @staticmethod
     def _set_receiver_location(
@@ -1365,21 +1415,20 @@ In this case, please set dist_in_data=True and read again."""
     def remove_src_by_new_rec(self):
         """
         remove ``src_points`` by new receivers
+
+        A source is kept if it is referenced by any remaining absolute,
+        common-source, or common-receiver record, including the second
+        event (``event_id2``) of a common-receiver record.
         """
-        self.src_points = self.src_points[
-            self.src_points.index.isin(self.rec_points["src_index"])
-        ]
-        if not self.rec_points_cr.empty:
-            self.src_points = pd.concat(
-                [self.src_points, self.src_points[
-                self.src_points.index.isin(self.rec_points_cr["src_index"])
-            ]])
+        keep = self.src_points.index.isin(self.rec_points["src_index"])
         if not self.rec_points_cs.empty:
-            self.src_points = pd.concat( 
-                [self.src_points, self.src_points[
-                self.src_points.index.isin(self.rec_points_cs["src_index"])
-            ]])
-        self.src_points = self.src_points.drop_duplicates()
+            keep |= self.src_points.index.isin(self.rec_points_cs["src_index"])
+        if not self.rec_points_cr.empty:
+            keep |= self.src_points.index.isin(self.rec_points_cr["src_index"])
+            keep |= self.src_points["event_id"].isin(
+                self.rec_points_cr["event_id2"]
+            ).to_numpy()
+        self.src_points = self.src_points[keep]
 
     def update_num_rec(self):
         """
