@@ -1,5 +1,5 @@
 import numpy as np
-from scipy.interpolate import griddata
+from scipy.ndimage import distance_transform_edt
 from . import _EARTH_RADIUS_KM
 
 def sind(deg):
@@ -156,20 +156,25 @@ def to_vtk(fname:str, model:dict, dep, lat, lon):
 
 
 def ignore_nan_3d(data):
-    index = np.where(~np.isnan(data))
-    values = data[index]
-    points = np.array(index).T
-    zidx = np.arange(data.shape[0])
-    yidx = np.arange(data.shape[1])
-    xidx = np.arange(data.shape[2])
-    zz, xx, yy = np.meshgrid(zidx, yidx, xidx, indexing='ij')
-    interpolated = griddata(
-        points, values,
-        (zz, xx, yy),
-        method='nearest'
+    """Fill NaN values by the value of the nearest non-NaN grid node.
+
+    Distances are measured in grid-index space.
+
+    :param data: 3D array that may contain NaN values
+    :type data: numpy.ndarray
+    :return: Copy of ``data`` without NaN values
+    :rtype: numpy.ndarray
+    """
+    data = np.asarray(data)
+    nan_mask = np.isnan(data)
+    if not nan_mask.any():
+        return data.copy()
+    if nan_mask.all():
+        raise ValueError("Cannot fill NaN values: all values are NaN")
+    nearest_index = distance_transform_edt(
+        nan_mask, return_distances=False, return_indices=True
     )
-    result = interpolated.reshape(data.shape)
-    return result
+    return data[tuple(nearest_index)]
 
 
 def str2val(str_val):

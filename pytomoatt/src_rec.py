@@ -257,9 +257,10 @@ class SrcRec:
             conflicting receiver location and stops reading; ``"remove"``
             removes all observations involving those receiver names;
             ``"max_count"`` keeps the location with the highest occurrence
-            count and removes observations at other locations; and
-            ``"rename"`` keeps the locations and appends ``_A``, ``_B``, ...
-            to distinguish them.
+            count and removes observations at other locations; ``"average"``
+            replaces all conflicting locations by their count-weighted mean
+            location; and ``"rename"`` keeps the locations and appends ``_A``,
+            ``_B``, ... to distinguish them.
         :type conflicting_receiver_action: str
         :return: class of SrcRec
         :rtype: SrcRec
@@ -269,12 +270,13 @@ class SrcRec:
             "remove",
             "rename",
             "max_count",
+            "average",
         }
         if conflicting_receiver_action not in valid_conflicting_receiver_actions:
             raise ValueError(
                 "Invalid conflicting_receiver_action: "
                 f"{conflicting_receiver_action!r}. Supported actions are "
-                "'error', 'remove', 'rename', and 'max_count'."
+                "'error', 'remove', 'rename', 'max_count', and 'average'."
             )
 
         sr = cls(fname=fname, **kwargs)
@@ -745,17 +747,19 @@ In this case, please set dist_in_data=True and read again."""
             :class:`ValueError` containing all conflicting locations;
             ``"remove"`` removes all observations involving those names;
             ``"max_count"`` keeps the location with the highest occurrence
-            count and removes observations at other locations; and
-            ``"rename"`` appends ``_A``, ``_B``, ... to each distinct
+            count and removes observations at other locations; ``"average"``
+            replaces all conflicting locations by their count-weighted mean
+            location, so that locations observed more often contribute more;
+            and ``"rename"`` appends ``_A``, ``_B``, ... to each distinct
             location.
         :type conflicting_receiver_action: str
         """
-        valid_actions = {"error", "remove", "rename", "max_count"}
+        valid_actions = {"error", "remove", "rename", "max_count", "average"}
         if conflicting_receiver_action not in valid_actions:
             raise ValueError(
                 "Invalid conflicting_receiver_action: "
                 f"{conflicting_receiver_action!r}. Supported actions are "
-                "'error', 'remove', 'rename', and 'max_count'."
+                "'error', 'remove', 'rename', 'max_count', and 'average'."
             )
 
         # get sources
@@ -830,6 +834,30 @@ In this case, please set dist_in_data=True and read again."""
                     f"{conflict_message}\n"
                     "Kept max-count receiver locations and removed "
                     f"other conflicting locations:\n{kept_receivers}"
+                )
+            elif conflicting_receiver_action == "average":
+                average_map = self._build_average_receiver_location_map(
+                    receiver_rows,
+                    conflicting_receiver_names,
+                )
+                self._set_receiver_records_location(average_map)
+                self._drop_stale_distaz_columns()
+                averaged_receivers = pd.DataFrame(
+                    [
+                        {
+                            "staname": name,
+                            "stla": latitude,
+                            "stlo": longitude,
+                            "stel": elevation,
+                        }
+                        for name, (latitude, longitude, elevation)
+                        in average_map.items()
+                    ]
+                ).to_string(index=False)
+                self.log.SrcReclog.warning(
+                    f"{conflict_message}\n"
+                    "Replaced conflicting locations by their count-weighted "
+                    f"mean location:\n{averaged_receivers}"
                 )
             else:
                 rename_map = self._build_conflicting_receiver_rename_map(
@@ -925,6 +953,106 @@ In this case, please set dist_in_data=True and read again."""
             keep &= ~name_mask | keep_location_mask
         receiver_records.drop(index=receiver_records.index[~keep], inplace=True)
         receiver_records.reset_index(drop=True, inplace=True)
+
+    @staticmethod
+    def _build_average_receiver_location_map(
+        receiver_rows,
+        conflicting_receiver_names,
+    ):
+        """Map each conflicting receiver name to its count-weighted mean location."""
+        average_map = {}
+        for receiver_name in conflicting_receiver_names:
+            locations = receiver_rows.loc[
+                receiver_rows["staname"].astype(str) == receiver_name,
+                ["stla", "stlo", "stel", "count"],
+            ]
+            counts = locations["count"].to_numpy(dtype=float)
+            average_map[receiver_name] = (
+                float(np.average(
+                    locations["stla"].to_numpy(dtype=float), weights=counts
+                )),
+                SrcRec._weighted_mean_longitude(
+                    locations["stlo"].to_numpy(dtype=float), counts
+                ),
+                float(np.average(
+                    locations["stel"].to_numpy(dtype=float), weights=counts
+                )),
+            )
+        return average_map
+
+    @staticmethod
+    def _weighted_mean_longitude(longitudes, weights):
+        """Weighted mean of longitudes that stays correct across the dateline.
+
+        Longitudes are unwrapped around the highest-weight longitude before
+        averaging, so 179 and -179 average to 180 rather than 0. The result
+        is returned in the input convention: [0, 360] if any input exceeds
+        180, otherwise [-180, 180].
+        """
+        longitudes = np.asarray(longitudes, dtype=float)
+        weights = np.asarray(weights, dtype=float)
+        reference = longitudes[np.argmax(weights)]
+        unwrapped = reference + (
+            (longitudes - reference + 180.0) % 360.0 - 180.0
+        )
+        mean = float(np.average(unwrapped, weights=weights))
+        lower, upper = (0.0, 360.0) if (longitudes > 180.0).any() \
+            else (-180.0, 180.0)
+        if mean < lower:
+            mean += 360.0
+        elif mean > upper:
+            mean -= 360.0
+        return mean
+
+    _DISTAZ_COLUMNS = ("dist_deg", "dist_km", "dist_3d_km", "az", "baz")
+
+    def _drop_stale_distaz_columns(self):
+        """Drop distance/azimuth columns after receiver locations change.
+
+        Methods that need them recalculate them with :meth:`calc_distaz`
+        when the columns are missing.
+        """
+        stale_columns = [
+            column for column in self._DISTAZ_COLUMNS
+            if column in self.rec_points.columns
+        ]
+        if stale_columns:
+            self.rec_points.drop(columns=stale_columns, inplace=True)
+            self.log.SrcReclog.warning(
+                "Receiver locations changed; dropped stale columns "
+                f"{stale_columns}. They will be recalculated when needed."
+            )
+
+    @staticmethod
+    def _set_receiver_location(
+        receiver_records,
+        name_col,
+        latitude_col,
+        longitude_col,
+        elevation_col,
+        location_map,
+    ):
+        """Overwrite receiver locations by name for one record column set."""
+        if receiver_records.empty:
+            return
+        receiver_names = receiver_records[name_col].astype(str)
+        for receiver_name, location in location_map.items():
+            name_mask = receiver_names == receiver_name
+            if not name_mask.any():
+                continue
+            for column, value in zip(
+                (latitude_col, longitude_col, elevation_col), location
+            ):
+                receiver_records.loc[name_mask, column] = value
+
+    def _set_receiver_records_location(self, location_map):
+        """Apply one location per receiver name to all record types."""
+        for receiver_records, field_names in self._iter_receiver_fields():
+            self._set_receiver_location(
+                receiver_records,
+                *field_names,
+                location_map,
+            )
 
     def _remove_receiver_records_except_locations(self, keep_map):
         """Remove non-max-count receiver locations from all record types."""
@@ -1287,21 +1415,20 @@ In this case, please set dist_in_data=True and read again."""
     def remove_src_by_new_rec(self):
         """
         remove ``src_points`` by new receivers
+
+        A source is kept if it is referenced by any remaining absolute,
+        common-source, or common-receiver record, including the second
+        event (``event_id2``) of a common-receiver record.
         """
-        self.src_points = self.src_points[
-            self.src_points.index.isin(self.rec_points["src_index"])
-        ]
-        if not self.rec_points_cr.empty:
-            self.src_points = pd.concat(
-                [self.src_points, self.src_points[
-                self.src_points.index.isin(self.rec_points_cr["src_index"])
-            ]])
+        keep = self.src_points.index.isin(self.rec_points["src_index"])
         if not self.rec_points_cs.empty:
-            self.src_points = pd.concat( 
-                [self.src_points, self.src_points[
-                self.src_points.index.isin(self.rec_points_cs["src_index"])
-            ]])
-        self.src_points = self.src_points.drop_duplicates()
+            keep |= self.src_points.index.isin(self.rec_points_cs["src_index"])
+        if not self.rec_points_cr.empty:
+            keep |= self.src_points.index.isin(self.rec_points_cr["src_index"])
+            keep |= self.src_points["event_id"].isin(
+                self.rec_points_cr["event_id2"]
+            ).to_numpy()
+        self.src_points = self.src_points[keep]
 
     def update_num_rec(self):
         """
@@ -1560,6 +1687,46 @@ In this case, please set dist_in_data=True and read again."""
         self.update(**kwargs)
         self.log.SrcReclog.info(
             "receiver records after removing: {}".format(self._count_records())
+        )
+
+    def _keep_receiver_records(self, rec_list):
+        """Keep only named receivers in all record types."""
+        receiver_names = {str(receiver_name) for receiver_name in rec_list}
+        for receiver_records, field_names in self._iter_receiver_fields():
+            if receiver_records.empty:
+                continue
+            name_col = field_names[0]
+            remove_mask = ~receiver_records[name_col].astype(str).isin(
+                receiver_names
+            )
+            receiver_records.drop(
+                index=receiver_records.index[remove_mask],
+                inplace=True,
+            )
+            receiver_records.reset_index(drop=True, inplace=True)
+
+    def select_by_rec_names(self, rec_list, **kwargs):
+        """Select receivers by name and remove others
+
+        Only observations of receivers in ``rec_list`` are retained in
+        absolute, common-source, and common-receiver records. A
+        common-source record is kept only if both of its receivers are
+        listed in ``rec_list``.
+
+        :param rec_list: Name(s) of receivers to be retained
+        :type rec_list: list or str
+        """
+        if not isinstance(rec_list, (list, tuple, set, pd.Series, np.ndarray, str)):
+            raise TypeError("rec_list should be in list or str")
+        if isinstance(rec_list, str):
+            rec_list = [rec_list]
+        self.log.SrcReclog.info(
+            "receiver records before selection: {}".format(self._count_records())
+        )
+        self._keep_receiver_records(rec_list)
+        self.update(**kwargs)
+        self.log.SrcReclog.info(
+            "receiver records after selection: {}".format(self._count_records())
         )
 
     def select_by_box_region(self, region, **kwargs):

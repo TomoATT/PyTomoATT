@@ -1,5 +1,6 @@
 import unittest
 from pytomoatt.src_rec import SrcRec
+from pytomoatt.distaz import DistAZ
 from pytomoatt.utils.src_rec_utils import (
     define_rec_cols,
     get_rec_points_types,
@@ -241,6 +242,137 @@ class TestSrcRec(unittest.TestCase):
             1,
         )
 
+    def test_average_conflicting_receivers_uses_count_weighted_mean(self):
+        sr = SrcRec("unused")
+        sr.src_points = pd.DataFrame({
+            "event_id": ["EVENT_0", "EVENT_1"],
+            "evla": [1.0, 2.0],
+            "evlo": [3.0, 4.0],
+            "evdp": [5.0, 6.0],
+            "num_rec": [3, 1],
+        })
+        sr.rec_points = pd.DataFrame({
+            "src_index": [0, 1],
+            "staname": ["STA_CONFLICT", "STA_CONFLICT"],
+            "stla": [10.0, 20.0],
+            "stlo": [30.0, 40.0],
+            "stel": [100.0, 200.0],
+        })
+        sr.rec_points_cs = pd.DataFrame({
+            "src_index": [0],
+            "staname1": ["STA_CONFLICT"],
+            "stla1": [10.0],
+            "stlo1": [30.0],
+            "stel1": [100.0],
+            "staname2": ["STA_CS"],
+            "stla2": [0.0],
+            "stlo2": [0.0],
+            "stel2": [0.0],
+        })
+        sr.rec_points_cr = pd.DataFrame({
+            "src_index": [0],
+            "event_id2": ["EVENT_1"],
+            "evla2": [2.0],
+            "evlo2": [4.0],
+            "evdp2": [6.0],
+            "staname": ["STA_CONFLICT"],
+            "stla": [10.0],
+            "stlo": [30.0],
+            "stel": [100.0],
+        })
+
+        sr.update_unique_src_rec(conflicting_receiver_action="average")
+
+        # (10, 30, 100) occurs 3 times and (20, 40, 200) once
+        expected = np.array([12.5, 32.5, 125.0])
+        self.assertEqual(sr.rec_points.shape[0], 2)
+        self.assertTrue(
+            np.allclose(
+                sr.rec_points[["stla", "stlo", "stel"]].to_numpy(dtype=float),
+                np.tile(expected, (2, 1)),
+            )
+        )
+        self.assertTrue(
+            np.allclose(
+                sr.rec_points_cs.loc[0, ["stla1", "stlo1", "stel1"]]
+                .to_numpy(dtype=float),
+                expected,
+            )
+        )
+        self.assertTrue(
+            np.allclose(
+                sr.rec_points_cs.loc[0, ["stla2", "stlo2", "stel2"]]
+                .to_numpy(dtype=float),
+                np.zeros(3),
+            )
+        )
+        self.assertTrue(
+            np.allclose(
+                sr.rec_points_cr.loc[0, ["stla", "stlo", "stel"]]
+                .to_numpy(dtype=float),
+                expected,
+            )
+        )
+        self.assertEqual(
+            sr.receivers[sr.receivers["staname"] == "STA_CONFLICT"].shape[0],
+            1,
+        )
+
+    def test_average_conflicting_receivers_across_dateline(self):
+        sr = SrcRec("unused")
+        sr.src_points = pd.DataFrame({
+            "event_id": ["EVENT_0", "EVENT_1"],
+            "evla": [1.0, 2.0],
+            "evlo": [3.0, 4.0],
+            "evdp": [5.0, 6.0],
+        })
+        sr.rec_points = pd.DataFrame({
+            "src_index": [0, 1],
+            "staname": ["STA_DATELINE", "STA_DATELINE"],
+            "stla": [10.0, 10.0],
+            "stlo": [179.0, -179.0],
+            "stel": [0.0, 0.0],
+        })
+
+        sr.update_unique_src_rec(conflicting_receiver_action="average")
+
+        self.assertTrue(
+            np.allclose(np.abs(sr.rec_points["stlo"].to_numpy()), 180.0)
+        )
+
+    def test_weighted_mean_longitude_keeps_input_convention(self):
+        mean_lon = SrcRec._weighted_mean_longitude
+        self.assertAlmostEqual(mean_lon([179.0, -177.0], [1, 1]), -179.0)
+        self.assertAlmostEqual(mean_lon([359.0, 3.0], [1, 1]), 1.0)
+        self.assertAlmostEqual(mean_lon([10.0, 20.0], [3, 1]), 12.5)
+
+    def test_average_conflicting_receivers_drops_stale_distaz(self):
+        sr = SrcRec("unused")
+        sr.src_points = pd.DataFrame({
+            "event_id": ["EVENT_0", "EVENT_1"],
+            "evla": [0.0, 0.0],
+            "evlo": [0.0, 0.0],
+            "evdp": [5.0, 5.0],
+        })
+        sr.rec_points = pd.DataFrame({
+            "src_index": [0, 1],
+            "staname": ["STA_CONFLICT", "STA_CONFLICT"],
+            "stla": [10.0, 20.0],
+            "stlo": [0.0, 0.0],
+            "stel": [0.0, 0.0],
+        })
+        sr.calc_distaz()
+
+        sr.update_unique_src_rec(conflicting_receiver_action="average")
+
+        for column in ("dist_deg", "dist_km", "dist_3d_km", "az", "baz"):
+            self.assertNotIn(column, sr.rec_points.columns)
+        sr.calc_distaz()
+        # recalculated from the averaged location (15, 0)
+        self.assertTrue(
+            np.allclose(sr.rec_points["dist_deg"], DistAZ(0, 0, 15, 0).delta)
+        )
+
     def test_normalize_phase_labels_corrects_pg_pn_case(self):
         sr = SrcRec("unused")
         sr.rec_points = pd.DataFrame({"phase": ["PG", "PN", "P"]})
@@ -293,6 +425,52 @@ class TestSrcRec(unittest.TestCase):
         self.assertNotIn("STA1", sr.rec_points["staname"].tolist())
         self.assertTrue(sr.rec_points_cs.empty)
         self.assertTrue(sr.rec_points_cr.empty)
+
+    def test_select_by_rec_names_keeps_only_listed_receivers(self):
+        sr = SrcRec.read(self.duplicate_index_fname)
+
+        sr.select_by_rec_names(["STA1"])
+
+        self.assertEqual(sr.rec_points["staname"].tolist(), ["STA1"])
+        # STA1--STA2 common-source record needs STA2, so it is removed
+        self.assertTrue(sr.rec_points_cs.empty)
+        # STA1 common-receiver record (EVT_A--EVT_B) is retained, and
+        # EVT_B must survive although it has no absolute arrival left
+        self.assertEqual(sr.rec_points_cr["staname"].tolist(), ["STA1"])
+        self.assertEqual(sr.rec_points_cr["event_id2"].tolist(), ["EVT_B"])
+        self.assertEqual(
+            sr.src_points["event_id"].tolist(), ["EVT_A", "EVT_B"]
+        )
+        src_index2 = sr.rec_points_cr["src_index2"].iloc[0]
+        self.assertEqual(sr.src_points.loc[src_index2, "event_id"], "EVT_B")
+
+    def test_remove_src_by_new_rec_keeps_sources_of_dd_records(self):
+        sr = SrcRec("unused")
+        sr.src_points = pd.DataFrame({
+            "event_id": ["EVT_ABS", "EVT_CS", "EVT_CR", "EVT_CR2", "EVT_NONE"],
+        })
+        sr.rec_points = pd.DataFrame({"src_index": [0]})
+        sr.rec_points_cs = pd.DataFrame({"src_index": [1]})
+        sr.rec_points_cr = pd.DataFrame({
+            "src_index": [2],
+            "event_id2": ["EVT_CR2"],
+        })
+
+        sr.remove_src_by_new_rec()
+
+        self.assertEqual(
+            sr.src_points["event_id"].tolist(),
+            ["EVT_ABS", "EVT_CS", "EVT_CR", "EVT_CR2"],
+        )
+
+    def test_select_by_rec_names_accepts_str_and_rejects_other_types(self):
+        sr = SrcRec.read(self.duplicate_index_fname)
+
+        sr.select_by_rec_names("STA2")
+
+        self.assertEqual(sr.rec_points["staname"].tolist(), ["STA2"])
+        with self.assertRaisesRegex(TypeError, "rec_list"):
+            sr.select_by_rec_names(1)
 
     def test_read_reindexes_duplicate_file_src_indices(self):
         sr = SrcRec.read(self.duplicate_index_fname)
